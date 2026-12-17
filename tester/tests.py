@@ -357,6 +357,7 @@ class UltimateIIPlusLatticeTests:
         self.dut.user_run_app(0x100)
         time.sleep(0.5)
         text = self.dut.user_read_console()
+        logger.info(text)
         if "DUT Main" not in text:
             raise TestFailCritical('Running test application failed')
 

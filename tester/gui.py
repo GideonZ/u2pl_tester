@@ -249,7 +249,14 @@ class MyGui:
         self.progress[2].update()
 
     def StartButtonClick(self, param):
+        # A <Button-1> binding also fires on a disabled button; don't start while a test is running
+        if str(self.start_button['state']) != 'normal':
+            return
         self.window.after(10, self.ExecuteTests)
+
+    def SerialEnterPressed(self, event):
+        if self.serial_entry.get().strip():
+            self.StartButtonClick(event)
 
     def RunOneTest(self, name):
         (func, doc) = self.functions[name]
@@ -305,6 +312,7 @@ class MyGui:
         if len(self.serial) == 0:
             messagebox.showerror("Serial #", "No serial number given!")
             self.start_button.configure(state = 'normal')
+            self.serial_entry.focus_force()
             return
 
         if not hasattr(self.testsuite, 'dut'):
@@ -313,6 +321,7 @@ class MyGui:
             except Exception as e:  # JtagClientException, but also e.g. pyftdi UsbToolsError when the tester is not found
                 messagebox.showerror("Failure!", f"Could not communicate with tester.\n{e}\nCheck if it is powered.\nCheck the USB connection.")
                 self.start_button.configure(state = 'normal')
+                self.serial_entry.focus_force()
                 return
 
         self.errors = 0
@@ -373,6 +382,7 @@ class MyGui:
         except Exception as e:
             messagebox.showerror("Database", f"Could not save test results!\n{e}")
         self.start_button.configure(state = 'normal')
+        self.serial_entry.focus_force()
 
     def setup(self):
         self.window=tk.Tk()
@@ -430,6 +440,8 @@ class MyGui:
         tk.Label(self.serial_frame, text = "Serial #:").grid(column = 0, row = 0)
         self.serial_entry = tk.Entry(self.serial_frame)
         self.serial_entry.grid(column = 1, row = 0)
+        self.serial_entry.bind('<Return>', self.SerialEnterPressed)
+        self.serial_entry.bind('<KP_Enter>', self.SerialEnterPressed)
         self.serial_frame.grid(column = 1, row = 3)
 
         self.start_button = tk.Button(self.main, text="Start!", font=("Liberation Serif", 16))
@@ -469,6 +481,7 @@ class MyGui:
         self.textbox.insert(tk.END, "Welcome to the U2+L Tester.\nPlace a board and press start!\n")
         self.textbox.see(tk.END)
         self.window.update()
+        self.serial_entry.focus_force()
 
     def run(self):
         self.window.mainloop()
@@ -497,6 +510,10 @@ class MyGui:
         messagebox.showerror("Unexpected Error",
                              f"{exc_type.__name__}: {exc_value}{where}\n\n"
                              "The board was NOT completely tested. The full traceback is shown in the log window.")
+        try:
+            self.serial_entry.focus_force()
+        except Exception:
+            pass
 
     def TabChanged(self, event):
         if self.notebook.select() == str(self.results.frame):
