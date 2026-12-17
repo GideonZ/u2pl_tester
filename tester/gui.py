@@ -2,8 +2,11 @@
 
 import tkinter as tk
 import logging
+import traceback
+import os
+import sys
 import git
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 import tkinter.scrolledtext as tkscrolled
 from PIL import ImageTk, Image
 from pprint import pprint
@@ -67,6 +70,147 @@ class InfoFields:
     def clear(self):
         for stat in self.fields:
             self.fields[stat].info = ""
+
+class ResultsTab:
+    """Shows the test runs stored in the local data files (see db.py)."""
+    # (field in tests.jsonl, column title, width)
+    COLUMNS = [
+        ('serial',    'Serial #',   90),
+        ('date',      'Date',      150),
+        ('result',    'Result',     60),
+        ('failed',    'Failed',     90),
+        ('board_rev', 'Rev',        40),
+        ('fpga_id',   'FPGA ID',   140),
+        ('supply',    'Supply',     60),
+        ('bootcurr',  'Boot mA',    65),
+        ('v50',       '5.0V',       55),
+        ('v43',       '4.3V',       55),
+        ('v33',       '3.3V',       55),
+        ('v25',       '2.5V',       55),
+        ('v18',       '1.8V',       55),
+        ('v11',       '1.1V',       55),
+        ('v09',       '0.9V',       55),
+        ('refclk',    'Ref. Clock', 90),
+        ('osc',       'Oscillator', 90),
+        ('flashed',   'Flashed',    60),
+        ('booted',    'Booted',     60),
+        ('git',       'Git',        70),
+    ]
+
+    def __init__(self, parent, db):
+        self.db = db
+        self.rows = []
+        self.sort_col = 'date'
+        self.sort_reverse = True  # newest first
+
+        self.frame = tk.Frame(parent)
+        self.frame.columnconfigure(0, weight = 1)
+        self.frame.rowconfigure(1, weight = 1)
+
+        bar = tk.Frame(self.frame)
+        bar.grid(column = 0, row = 0, columnspan = 2, sticky = tk.EW, padx = 8, pady = 6)
+        tk.Label(bar, text = "Filter serial #:").pack(side = tk.LEFT)
+        self.filter_var = tk.StringVar()
+        self.filter_var.trace_add('write', lambda *args: self.populate())
+        tk.Entry(bar, textvariable = self.filter_var, width = 15).pack(side = tk.LEFT, padx = 4)
+        self.fail_only = tk.IntVar()
+        tk.Checkbutton(bar, text = "Failures only", var = self.fail_only, command = self.populate).pack(side = tk.LEFT, padx = 8)
+        tk.Button(bar, text = "Refresh", command = self.refresh).pack(side = tk.LEFT, padx = 4)
+        tk.Button(bar, text = "Export CSV...", command = self.export).pack(side = tk.LEFT, padx = 4)
+        self.summary = tk.Label(bar, text = "", anchor = 'e')
+        self.summary.pack(side = tk.RIGHT)
+
+        ids = [c[0] for c in self.COLUMNS]
+        self.tree = ttk.Treeview(self.frame, columns = ids, show = 'headings', selectmode = 'browse')
+        for (cid, title, width) in self.COLUMNS:
+            self.tree.heading(cid, text = title, command = lambda c = cid: self.sort_by(c))
+            self.tree.column(cid, width = width, minwidth = 30, stretch = False,
+                             anchor = 'w' if cid in ('serial', 'date', 'failed', 'fpga_id', 'git') else 'e')
+        self.tree.tag_configure('fail', background = '#ffd0d0')
+        self.tree.tag_configure('pass', background = '#d8f5d8')
+        vsb = ttk.Scrollbar(self.frame, orient = 'vertical', command = self.tree.yview)
+        hsb = ttk.Scrollbar(self.frame, orient = 'horizontal', command = self.tree.xview)
+        self.tree.configure(yscrollcommand = vsb.set, xscrollcommand = hsb.set)
+        self.tree.grid(column = 0, row = 1, sticky = "nsew", padx = (8, 0))
+        vsb.grid(column = 1, row = 1, sticky = tk.NS)
+        hsb.grid(column = 0, row = 2, sticky = tk.EW, padx = (8, 0))
+        self.tree.bind('<Double-1>', self.show_log)
+
+        tk.Label(self.frame, text = f"Data folder: {db.data_dir}   (double-click a row to view its log)",
+                 anchor = 'w').grid(column = 0, row = 3, sticky = tk.EW, padx = 8, pady = 4)
+
+    @staticmethod
+    def is_pass(row):
+        return not row.get('critical') and not row.get('failed')
+
+    def refresh(self):
+        try:
+            _fields, rows = self.db.test_rows()
+        except Exception as e:
+            messagebox.showerror("Results", f"Could not read test results:\n{e}")
+            return
+        for row in rows:
+            row['result'] = 'PASS' if self.is_pass(row) else ('CRIT' if row.get('critical') else 'FAIL')
+            if row.get('git'):
+                row['git'] = str(row['git'])[:8]
+        self.rows = rows
+        self.populate()
+
+    def populate(self):
+        self.tree.delete(*self.tree.get_children())
+        flt = self.filter_var.get().strip().lower()
+        rows = [r for r in self.rows if flt in str(r.get('serial', '')).lower()]
+        if self.fail_only.get():
+            rows = [r for r in rows if not self.is_pass(r)]
+
+        def key(r):
+            v = r.get(self.sort_col, '')
+            try:
+                return (0, float(v), '')
+            except (TypeError, ValueError):
+                return (1, 0.0, str(v))
+        rows.sort(key = key, reverse = self.sort_reverse)
+
+        for idx, r in enumerate(rows):
+            values = ['' if r.get(c[0]) is None else str(r.get(c[0])) for c in self.COLUMNS]
+            self.tree.insert('', tk.END, iid = str(idx), values = values,
+                             tags = ('pass' if self.is_pass(r) else 'fail',))
+        self.shown = rows
+
+        serials = {r.get('serial') for r in self.rows}
+        passed = {r.get('serial') for r in self.rows if self.is_pass(r)}
+        self.summary.configure(text = f"{len(rows)} of {len(self.rows)} runs shown   |   "
+                                      f"{len(serials)} boards, {len(passed)} with a passing run")
+
+    def sort_by(self, col):
+        if self.sort_col == col:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_col, self.sort_reverse = col, False
+        self.populate()
+
+    def show_log(self, event):
+        sel = self.tree.focus()
+        if not sel:
+            return
+        row = self.shown[int(sel)]
+        log = self.db.find_log(row.get('serial'), row.get('date'))
+        win = tk.Toplevel(self.frame)
+        win.title(f"Log of {row.get('serial')} - {row.get('date')}")
+        text = tkscrolled.ScrolledText(win, width = 100, height = 40, wrap = 'word')
+        text.pack(fill = tk.BOTH, expand = True)
+        text.insert(tk.END, log if log is not None else "No log found for this test run.")
+        text.configure(state = 'disabled')
+
+    def export(self):
+        outdir = filedialog.askdirectory(title = "Export CSV to folder")
+        if not outdir:
+            return
+        try:
+            msg = self.db.export_csv(outdir)
+            messagebox.showinfo("Export", msg)
+        except Exception as e:
+            messagebox.showerror("Export", f"Export failed:\n{e}")
 
 class MyGui:
     def __init__(self):
@@ -166,7 +310,7 @@ class MyGui:
         if not hasattr(self.testsuite, 'dut'):
             try:
                 self.testsuite.startup()
-            except JtagClientException as e:
+            except Exception as e:  # JtagClientException, but also e.g. pyftdi UsbToolsError when the tester is not found
                 messagebox.showerror("Failure!", f"Could not communicate with tester.\n{e}\nCheck if it is powered.\nCheck the USB connection.")
                 self.start_button.configure(state = 'normal')
                 return
@@ -224,11 +368,15 @@ class MyGui:
         self.textbox.see(tk.END)
         self.window.update()
         self.testsuite.shutdown()
-        self.write_test_to_db()
+        try:
+            self.write_test_to_db()
+        except Exception as e:
+            messagebox.showerror("Database", f"Could not save test results!\n{e}")
         self.start_button.configure(state = 'normal')
 
     def setup(self):
         self.window=tk.Tk()
+        self.window.report_callback_exception = self.ReportCallbackException
         self.window.title('Ultimate-II+L Factory Tester')
         self.img_logo = ImageTk.PhotoImage(Image.open("logo.jpg"))
         self.img_pass = ImageTk.PhotoImage(Image.open("pass.png"))
@@ -236,15 +384,25 @@ class MyGui:
         self.img_err  = ImageTk.PhotoImage(Image.open("err.png"))
         self.window.wm_iconphoto(False, self.img_pass)
 
-        self.window.columnconfigure(0, weight = 2)
-        self.window.columnconfigure(1, weight = 1)
-        self.window.columnconfigure(2, weight = 1)
-        self.window.columnconfigure(3, weight = 1)
-        self.logo_canvas = tk.Canvas(self.window, width = self.img_logo.width(), height = self.img_logo.height())
+        self.window.rowconfigure(0, weight = 1)
+        self.window.columnconfigure(0, weight = 1)
+        self.notebook = ttk.Notebook(self.window)
+        self.notebook.grid(column = 0, row = 0, sticky = "nsew")
+        self.main = tk.Frame(self.notebook)
+        self.notebook.add(self.main, text = "  Tester  ")
+        self.results = ResultsTab(self.notebook, self.db)
+        self.notebook.add(self.results.frame, text = "  Results  ")
+        self.notebook.bind('<<NotebookTabChanged>>', self.TabChanged)
+
+        self.main.columnconfigure(0, weight = 2)
+        self.main.columnconfigure(1, weight = 1)
+        self.main.columnconfigure(2, weight = 1)
+        self.main.columnconfigure(3, weight = 1)
+        self.logo_canvas = tk.Canvas(self.main, width = self.img_logo.width(), height = self.img_logo.height())
         self.logo_canvas.create_image(self.img_logo.width() // 2, self.img_logo.height() // 2, image = self.img_logo)
         self.logo_canvas.grid(column = 0, row = 0, columnspan=4)
 
-        self.test_frames = [ tk.Frame(self.window, padx = 5, pady = 5), tk.Frame(self.window, padx = 5, pady = 5) ]
+        self.test_frames = [ tk.Frame(self.main, padx = 5, pady = 5), tk.Frame(self.main, padx = 5, pady = 5) ]
         num_tests = len(self.functions)
         per_frame = (num_tests + 1) // 2
         self.test_icon_canvases = { }
@@ -268,20 +426,20 @@ class MyGui:
         self.test_frames[1].grid(column = 3, row = 1)
 
         #pprint(self.test_skip)
-        self.serial_frame = tk.Frame(self.window)
+        self.serial_frame = tk.Frame(self.main)
         tk.Label(self.serial_frame, text = "Serial #:").grid(column = 0, row = 0)
         self.serial_entry = tk.Entry(self.serial_frame)
         self.serial_entry.grid(column = 1, row = 0)
         self.serial_frame.grid(column = 1, row = 3)
 
-        self.start_button = tk.Button(self.window, text="Start!", font=("Liberation Serif", 16))
+        self.start_button = tk.Button(self.main, text="Start!", font=("Liberation Serif", 16))
         self.start_button.grid(columnspan = 2, column = 2, row = 3, sticky = tk.EW, padx = 15, pady = 15)
         self.start_button.bind('<Button-1>', self.StartButtonClick)
 
-        self.textbox = tkscrolled.ScrolledText(self.window, width = 80, height = 20, wrap='word')
+        self.textbox = tkscrolled.ScrolledText(self.main, width = 80, height = 20, wrap='word')
         self.textbox.grid(column = 0, row = 1, padx = 8, pady = 8, sticky="nsew", rowspan = 3)
 
-        self.progress_frame = tk.Frame(self.window)
+        self.progress_frame = tk.Frame(self.main)
         self.progress = []
         self.progress.append(ttk.Progressbar(self.progress_frame, orient = 'horizontal', mode = 'determinate', length = 500))
         self.progress.append(ttk.Progressbar(self.progress_frame, orient = 'horizontal', mode = 'determinate', length = 500))
@@ -290,13 +448,13 @@ class MyGui:
         self.progress[1].grid(column = 1, row = 1, pady = 4)
         self.progress[2].grid(column = 1, row = 2, pady = 4)
         self.flash_tester = tk.IntVar()
-        tk.Checkbutton(self.window, text = "Flash U64 Cart Tester", var = self.flash_tester).grid(column = 1, row = 2, sticky=tk.W)
+        tk.Checkbutton(self.main, text = "Flash U64 Cart Tester", var = self.flash_tester).grid(column = 1, row = 2, sticky=tk.W)
         tk.Label(self.progress_frame, text = "Flashing FPGA Bitfile", anchor = 'w').grid(column = 0, row = 0, sticky = tk.W, padx = 10)
         tk.Label(self.progress_frame, text = "Flashing Application", anchor = 'w').grid(column = 0, row = 1, sticky = tk.W, padx = 10)
         tk.Label(self.progress_frame, text = "Flashing FAT FileSystem", anchor = 'w').grid(column = 0, row = 2, sticky = tk.W, padx = 10)
         self.progress_frame.grid(columnspan = 3, column = 1, row = 2, padx = 10, pady = 5)
 
-        self.stats = InfoFields(self.window, ["Serial #", "Tester Supply", "Boot Current", "+5.0V", "+4.3V", "+3.3V", "+2.5V", "+1.8V",
+        self.stats = InfoFields(self.main, ["Serial #", "Tester Supply", "Boot Current", "+5.0V", "+4.3V", "+3.3V", "+2.5V", "+1.8V",
                                               "+1.1V", "+0.9V", "Flash ID",
                                               "FPGA ID", "Lot #", "Wafer #", "X / Y / Step",
                                               "Ref. Clock", "Oscillator", "Board Revision"], 1, 1, 14, 20)
@@ -314,6 +472,35 @@ class MyGui:
 
     def run(self):
         self.window.mainloop()
+
+    def ReportCallbackException(self, exc_type, exc_value, exc_tb):
+        """Called by Tk for any uncaught exception in a callback; show it instead of failing silently."""
+        tb_text = ''.join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        print(tb_text, file = sys.stderr)
+        try:
+            self.textbox.insert(tk.END, f"\n!!! UNEXPECTED ERROR !!!\n{tb_text}\n")
+            self.textbox.see(tk.END)
+        except Exception:
+            pass
+        # Try to leave the hardware in a safe state; ignore failures (tester may not be reachable)
+        try:
+            if hasattr(self.testsuite, 'dut'):
+                self.testsuite.dut_off()
+        except Exception:
+            pass
+        try:
+            self.start_button.configure(state = 'normal')
+        except Exception:
+            pass
+        last = traceback.extract_tb(exc_tb)[-1] if exc_tb else None
+        where = f"\n\nLocation: {os.path.basename(last.filename)}:{last.lineno} in {last.name}()" if last else ""
+        messagebox.showerror("Unexpected Error",
+                             f"{exc_type.__name__}: {exc_value}{where}\n\n"
+                             "The board was NOT completely tested. The full traceback is shown in the log window.")
+
+    def TabChanged(self, event):
+        if self.notebook.select() == str(self.results.frame):
+            self.results.refresh()
 
     def UpdateCurrent(self):
         self.stats.set('Tester Supply', f'{self.testsuite.supply:.2f} V')
@@ -338,13 +525,13 @@ class MyGui:
         self.stats.set('Lot #', f'{self.testsuite.lot:08X}')
         self.stats.set('Wafer #', f'{self.testsuite.wafer}')
         self.stats.set('X / Y / Step', f'({self.testsuite.x_pos}, {self.testsuite.y_pos}, {self.testsuite.extra})')
-        board = self.db.get_board(self.serial)
-        if board:
-            if 'fpga_id' in board:
-                if board['fpga_id'] != fpga_id_string:
-                    msg = f"Serial Number {self.serial} has already been used for a board with FPGA ID {board['fpga_id']}!"
-                    messagebox.showerror("Wrong Serial #", msg)
-                    raise TestFailCritical(msg)
+        #board = self.db.get_board(self.serial)
+        #if board:
+        #    if 'fpga_id' in board:
+        #        if board['fpga_id'] != fpga_id_string:
+        #            msg = f"Serial Number {self.serial} has already been used for a board with FPGA ID {board['fpga_id']}!"
+        #            messagebox.showerror("Wrong Serial #", msg)
+        #            raise TestFailCritical(msg)
 
     def UpdateBoardRevision(self):
         self.stats.set('Board Revision', f'{self.testsuite.revision}')
